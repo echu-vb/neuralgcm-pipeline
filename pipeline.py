@@ -29,6 +29,7 @@ from dinosaur import xarray_utils
 from scipy.stats import genextreme
 from scipy.optimize import minimize
 import neuralgcm
+import time
 
 # ============================== CONFIG ======================================
 
@@ -313,48 +314,95 @@ def build_climatology(locations, run_indices=None, windows=None, cache_path=None
     return climatology, precip_var
 
 
+_FORECAST_PREP_CACHE = {
+    "key": None,
+    "value": None,
+}
+
+
+def prepare_forecast_inputs(model, init_date):
+    """Prepare ERA5/model inputs once for all ensemble members.
+
+    Caches RNG-independent preprocessing (opening ERA5, slicing, NaN checks,
+    building the ConservativeRegridder, regridding, and converting to model
+    inputs/forcings) for the current (model, init_date).
+    """
+    cache_key = (id(model), str(init_date))
+    if _FORECAST_PREP_CACHE["key"] == cache_key:
+        return _FORECAST_PREP_CACHE["value"]
+
+    print(
+        f"\nPreparing ERA5 initial conditions for {init_date} "
+        f"(once for this ensemble)...",
+        flush=True,
+    )
+    prep_start = time.perf_counter()
+
+    full_era5 = xr.open_zarr(ERA5_PATH, chunks=None, storage_options=dict(token="anon"))
+    try:
+        needed_vars = model.input_variables + model.forcing_variables
+        era5_slice = full_era5[needed_vars].sel(time=init_date, method="nearest").compute()
+        era5_slice = era5_slice.expand_dims("time")
+
+        for var in needed_vars:
+            frac_nan = float(np.isnan(era5_slice[var].values).mean())
+            if frac_nan > 0.99:
+                raise RuntimeError(
+                    f"ERA5 variable '{var}' at {init_date} is {frac_nan*100:.1f}% NaN. "
+                    f"This almost always means the requested date is too recent -- "
+                    f"ERA5 reanalysis typically lags 5+ days (preliminary) to several "
+                    f"months (final, quality-controlled) behind the present. Pick an "
+                    f"init_date at least a month in the past and retry."
+                )
+            elif frac_nan > 0.05:
+                print(
+                    f"WARNING: '{var}' at {init_date} is {frac_nan*100:.1f}% NaN "
+                    f"-- check this before trusting downstream results.",
+                    flush=True,
+                )
+
+        era5_grid = spherical_harmonic.Grid(
+            latitude_nodes=full_era5.sizes["latitude"],
+            longitude_nodes=full_era5.sizes["longitude"],
+            latitude_spacing=xarray_utils.infer_latitude_spacing(full_era5.latitude),
+            longitude_offset=xarray_utils.infer_longitude_offset(full_era5.longitude),
+        )
+        regridder = horizontal_interpolation.ConservativeRegridder(
+            era5_grid, model.data_coords.horizontal, skipna=True
+        )
+        eval_era5 = xarray_utils.regrid(era5_slice, regridder)
+        eval_era5 = xarray_utils.fill_nan_with_nearest(eval_era5)
+
+        inputs = model.inputs_from_xarray(eval_era5.isel(time=0))
+        input_forcings = model.forcings_from_xarray(eval_era5.isel(time=0))
+        all_forcings = model.forcings_from_xarray(eval_era5.head(time=1))
+    finally:
+        full_era5.close()
+
+    prepared = {
+        "inputs": inputs,
+        "input_forcings": input_forcings,
+        "all_forcings": all_forcings,
+    }
+    _FORECAST_PREP_CACHE["key"] = cache_key
+    _FORECAST_PREP_CACHE["value"] = prepared
+
+    prep_seconds = time.perf_counter() - prep_start
+    print(f"ERA5 preparation complete in {prep_seconds:.1f}s.", flush=True)
+    return prepared
+
+
 def run_forecast(model, init_date, days, rng_seed=42):
     # Initializes a forecast from real ERA5 reanalysis at a chosen date, regrids it to
     # NeuralGCM's native grid, and runs the model forward using the stochastic
     # precipitation checkpoint.
-    full_era5 = xr.open_zarr(ERA5_PATH, chunks=None, storage_options=dict(token="anon"))
-
-    needed_vars = model.input_variables + model.forcing_variables
-    era5_slice = full_era5[needed_vars].sel(time=init_date, method="nearest").compute()
-    era5_slice = era5_slice.expand_dims("time")
-
-    for var in needed_vars:
-        frac_nan = float(np.isnan(era5_slice[var].values).mean())
-        if frac_nan > 0.99:
-            raise RuntimeError(
-                f"ERA5 variable '{var}' at {init_date} is {frac_nan*100:.1f}% NaN. "
-                f"This almost always means the requested date is too recent -- "
-                f"ERA5 reanalysis typically lags 5+ days (preliminary) to several "
-                f"months (final, quality-controlled) behind the present. Pick an "
-                f"init_date at least a month in the past and retry."
-            )
-        elif frac_nan > 0.05:
-            print(f"WARNING: '{var}' at {init_date} is {frac_nan*100:.1f}% NaN "
-                  f"-- check this before trusting downstream results.")
-
-    era5_grid = spherical_harmonic.Grid(
-        latitude_nodes=full_era5.sizes["latitude"],
-        longitude_nodes=full_era5.sizes["longitude"],
-        latitude_spacing=xarray_utils.infer_latitude_spacing(full_era5.latitude),
-        longitude_offset=xarray_utils.infer_longitude_offset(full_era5.longitude),
-    )
-    regridder = horizontal_interpolation.ConservativeRegridder(
-        era5_grid, model.data_coords.horizontal, skipna=True
-    )
-    eval_era5 = xarray_utils.regrid(era5_slice, regridder)
-    eval_era5 = xarray_utils.fill_nan_with_nearest(eval_era5)
-
-    inputs = model.inputs_from_xarray(eval_era5.isel(time=0))
-    input_forcings = model.forcings_from_xarray(eval_era5.isel(time=0))
+    prepared = prepare_forecast_inputs(model, init_date)
+    inputs = prepared["inputs"]
+    input_forcings = prepared["input_forcings"]
+    all_forcings = prepared["all_forcings"]
 
     rng_key = jax.random.key(rng_seed)
     initial_state = model.encode(inputs, input_forcings, rng_key)
-    all_forcings = model.forcings_from_xarray(eval_era5.head(time=1))
 
     inner_steps = 24  # save output every 24 hours -> daily
     outer_steps = days + 1
